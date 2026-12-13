@@ -7,7 +7,7 @@ Projects use GNOME's contributed-projects list plus authored MR targets and
 previously observed contributed projects, rather than counting personal forks.
 """
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import random
@@ -24,7 +24,7 @@ START = '<!-- GNOME-ACTIVITY:START -->'
 END = '<!-- GNOME-ACTIVITY:END -->'
 
 
-def get_url(url):
+def get_url(url, attempts=6):
     request = Request(
         url,
         headers={
@@ -35,25 +35,25 @@ def get_url(url):
     # gitlab.gnome.org occasionally returns transient responses for repository
     # and calendar queries. Scheduled jobs must outlive brief endpoint quirks
     # rather than abandoning the entire daily refresh.
-    for attempt in range(6):
+    for attempt in range(attempts):
         try:
             with urlopen(request, timeout=40) as response:
                 return json.load(response), response.headers.get('X-Next-Page', '')
         except (HTTPError, URLError, TimeoutError) as error:
             code = error.code if isinstance(error, HTTPError) else None
             retryable = code in (406, 429) or (code is not None and code >= 500) or not isinstance(error, HTTPError)
-            if not retryable or attempt == 5:
+            if not retryable or attempt == attempts - 1:
                 raise
             delay = min(30, 3 * (2 ** attempt)) + random.random()
             print(f'GitLab request failed ({error}); retrying in {delay:.1f}s: {url}', flush=True)
             time.sleep(delay)
 
 
-def get(path, **params):
-    return get_url(BASE + '/api/v4' + path + ('?' + urlencode(params) if params else ''))
+def get(path, attempts=6, **params):
+    return get_url(BASE + '/api/v4' + path + ('?' + urlencode(params) if params else ''), attempts)
 
 
-def pages(path, **params):
+def pages(path, attempts=6, **params):
     result = []
     page = '1'
     seen = set()
@@ -61,7 +61,7 @@ def pages(path, **params):
         if page in seen or len(seen) >= 200:
             raise RuntimeError('Pagination did not finish; retaining previous stats')
         seen.add(page)
-        items, next_page = get(path, **params, per_page=100, page=page)
+        items, next_page = get(path, attempts, **params, per_page=100, page=page)
         if not isinstance(items, list):
             raise RuntimeError('Expected a GitLab list response')
         result.extend(items)
@@ -137,10 +137,33 @@ def main():
     authors = {USERNAME, user['name']}
     names = {name.casefold() for name in authors}
 
+    # An unbounded all-branch author search walks the whole history of large
+    # repositories (e.g. GNOME/mutter) and times out server-side as HTTP 500
+    # on every attempt. Bounding it to a year before the account's first
+    # public activity keeps every relevant commit while letting GitLab stop
+    # the walk early.
+    first_seen = min(
+        [date.fromisoformat(i['created_at'][:10]) for i in mrs + issues]
+        + [date.fromisoformat(day) for day in calendar]
+        + [now.date()]
+    )
+    since = (first_seen - timedelta(days=365)).isoformat() + 'T00:00:00Z'
+    degraded = []
+
     def commits_for(job):
         pid, author = job
+        path = f'/projects/{pid}/repository/commits'
         try:
-            return pages(f'/projects/{pid}/repository/commits', author=author, all='true')
+            try:
+                return pages(path, attempts=3, author=author, all='true', since=since)
+            except HTTPError as error:
+                # If even the bounded search keeps failing, count the default
+                # branch rather than abandoning the whole refresh.
+                if error.code < 500:
+                    raise
+                print(f'All-branch commit search failed for project {pid}; using default branch', flush=True)
+                degraded.append(pid)
+                return pages(path, author=author, since=since)
         except HTTPError as error:
             # Source forks can be deleted or made private after an MR is
             # opened. Their commits are normally still present upstream, so
@@ -160,7 +183,13 @@ def main():
 
     # Fetch everything before touching generated files, so API failure retains
     # the previous successful public snapshot.
-    metrics = {'mrs': len(mrs), 'issues': len(issues), 'projects': len(contributed_ids), 'commits': len(commit_ids)}
+    commit_total = len(commit_ids)
+    if degraded and commit_total < old.get('metrics', {}).get('commits', 0):
+        # A default-branch fallback misses unmerged MR revisions; never let a
+        # partial fetch shrink the published total.
+        commit_total = old['metrics']['commits']
+        print(f'Keeping previous commit total {commit_total} after partial fetch', flush=True)
+    metrics = {'mrs': len(mrs), 'issues': len(issues), 'projects': len(contributed_ids), 'commits': commit_total}
     readme = ROOT / 'README.md'
     original = readme.read_text()
     # The README may embed the SVGs directly; only rewrite it when the
